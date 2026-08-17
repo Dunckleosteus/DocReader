@@ -3,7 +3,7 @@
 POC: PDF -> OCR -> Clean Text -> TTS.
 Outputs:
 - {filename}_cleaned.txt (cleaned text)
-- {filename}.mp3 (audio)
+- {filename}.mp3 (audio, properly merged)
 """
 from mistralai.client import Mistral
 import re
@@ -11,6 +11,8 @@ import sys
 import os
 import httpx
 import asyncio
+import base64
+import subprocess
 
 
 def extract_text_with_ocr(pdf_path: str, api_key: str) -> str:
@@ -43,15 +45,13 @@ def remove_citations(text: str) -> str:
 
 
 async def text_to_speech(text: str, api_key: str, voice: str) -> bytes:
-    """Generate audio from text using Mistral TTS (with chunking for long text)."""
-    import base64
-    import json
-    
+    """Generate audio from text using Mistral TTS (with proper MP3 merging)."""
     # Voxtral TTS has a 4096 character limit per request
     max_chunk_size = 4000
     chunks = [text[i:i+max_chunk_size] for i in range(0, len(text), max_chunk_size)]
     
-    audio_parts = []
+    # Save each chunk as a separate MP3
+    chunk_files = []
     async with httpx.AsyncClient(timeout=120.0) as client:
         for i, chunk in enumerate(chunks):
             print(f"  Generating audio for chunk {i+1}/{len(chunks)}...")
@@ -69,10 +69,42 @@ async def text_to_speech(text: str, api_key: str, voice: str) -> bytes:
             )
             response.raise_for_status()
             data = response.json()
-            audio_data = data.get("audio_data", "")
-            audio_parts.append(base64.b64decode(audio_data))
+            audio_data = base64.b64decode(data["audio_data"])
+            
+            # Save chunk to temp file
+            chunk_path = f"/tmp/chunk_{i}.mp3"
+            with open(chunk_path, "wb") as f:
+                f.write(audio_data)
+            chunk_files.append(chunk_path)
     
-    return b''.join(audio_parts)
+    # Merge chunks with ffmpeg (fixes headers and prevents trailing off)
+    print("  Merging chunks with ffmpeg...")
+    list_path = "/tmp/filelist.txt"
+    with open(list_path, "w") as f:
+        for cf in chunk_files:
+            f.write(f"file '{cf}'\n")
+    
+    merged_path = "/tmp/merged.mp3"
+    result = subprocess.run(
+        ["ffmpeg", "-f", "concat", "-safe", "0", "-i", list_path, "-c", "copy", merged_path],
+        capture_output=True,
+        text=True
+    )
+    if result.returncode != 0:
+        print(f"  ffmpeg error: {result.stderr}")
+        # Fallback: return first chunk only
+        with open(chunk_files[0], "rb") as f:
+            return f.read()
+    
+    # Cleanup
+    for cf in chunk_files:
+        os.remove(cf)
+    os.remove(list_path)
+    
+    with open(merged_path, "rb") as f:
+        audio = f.read()
+    os.remove(merged_path)
+    return audio
 
 
 def main():
@@ -116,7 +148,7 @@ def main():
     print(f"Text saved to: {text_output}")
 
     # Step 3: TTS
-    print(f"Step 3: Generating audio with voice '{voice}'...")
+    print(f"Step 3: Generating audio with voice '{voice_name}'...")
     audio = asyncio.run(text_to_speech(cleaned_text, api_key, voice))
 
     audio_output = os.path.splitext(pdf_path)[0] + ".mp3"
